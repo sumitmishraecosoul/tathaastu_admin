@@ -27,6 +27,7 @@ app.use("/api/orders", require("./routes/orders"));
 app.use("/api/events", require("./routes/events"));
 app.use("/api/notifications", require("./routes/notifications"));
 app.use("/api/analytics", require("./routes/analytics"));
+app.use("/api/partners", require("./routes/partners"));
 
 // Health check
 app.get("/api/health", (req, res) => {

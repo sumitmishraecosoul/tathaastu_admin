@@ -1,239 +1,499 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { usePathname } from "next/navigation";
 import DashboardLayout from "@/components/layout/DashboardLayout";
-import { Plus, Eye, Edit, Trash2, Search, FileText, History, X } from "lucide-react";
+import { useAuthStore } from "@/store/authStore";
+import { apiRequest } from "@/lib/api";
+import { AlertCircle, CalendarClock, LinkIcon, RefreshCcw, Search } from "lucide-react";
 import { motion } from "framer-motion";
-import PPTBuilder from "@/components/PPTBuilder";
 
-interface Query {
+interface QueryRecord {
   id: string;
-  clientName: string;
-  queryType: string;
-  date: string;
-  status: "pending" | "in-progress" | "completed";
-  assignedTo: string;
-  clientEmail?: string;
-  solution?: {
-    status: "draft" | "completed";
-    createdAt: string;
-    updatedAt: string;
+  enquiryType: string;
+  enquiryTopics: string[];
+  message?: string;
+  priority: "normal" | "high" | "urgent";
+  status: "new" | "in_progress" | "awaiting_customer" | "resolved" | "closed";
+  meetingLink?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  assignedTo?: {
+    id: string;
+    name: string;
+    email: string;
+    role: string;
+  } | null;
+  customer: {
+    firstName?: string;
+    lastName?: string;
+    email?: string;
+    phone?: string;
+    fullName?: string;
   };
+  unreadForCurrentUser?: boolean;
 }
 
-const mockQueries: Query[] = [
-  { id: "Q001", clientName: "John Doe", queryType: "Astrology", date: "2025-01-15", status: "pending", assignedTo: "Astrologer A", clientEmail: "john@example.com" },
-  { id: "Q002", clientName: "Jane Smith", queryType: "Numerology", date: "2025-01-15", status: "in-progress", assignedTo: "Numerologist B", clientEmail: "jane@example.com", solution: { status: "draft", createdAt: "2025-01-15", updatedAt: "2025-01-15" } },
-  { id: "Q003", clientName: "Mike Johnson", queryType: "Tarot", date: "2025-01-14", status: "completed", assignedTo: "Tarot Reader C", clientEmail: "mike@example.com", solution: { status: "completed", createdAt: "2025-01-14", updatedAt: "2025-01-14" } },
-  { id: "Q004", clientName: "Sarah Williams", queryType: "Palmistry", date: "2025-01-14", status: "pending", assignedTo: "Palmist D", clientEmail: "sarah@example.com" },
-  { id: "Q005", clientName: "David Brown", queryType: "Astrology", date: "2025-01-13", status: "completed", assignedTo: "Astrologer A", clientEmail: "david@example.com", solution: { status: "completed", createdAt: "2025-01-13", updatedAt: "2025-01-13" } },
-];
+interface PartnerOption {
+  id: string;
+  name: string;
+  email: string;
+}
+
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000/api";
+
+function formatStatus(status: QueryRecord["status"]) {
+  switch (status) {
+    case "new":
+      return "New";
+    case "in_progress":
+      return "In Progress";
+    case "awaiting_customer":
+      return "Awaiting Customer";
+    case "resolved":
+      return "Resolved";
+    case "closed":
+      return "Closed";
+    default:
+      return status;
+  }
+}
+
+function statusBadgeClass(status: QueryRecord["status"]) {
+  switch (status) {
+    case "new":
+      return "bg-blue-100 text-blue-800";
+    case "in_progress":
+      return "bg-purple-100 text-purple-800";
+    case "awaiting_customer":
+      return "bg-amber-100 text-amber-800";
+    case "resolved":
+      return "bg-green-100 text-green-800";
+    case "closed":
+      return "bg-gray-100 text-gray-800";
+    default:
+      return "bg-gray-100 text-gray-800";
+  }
+}
+
+function formatDate(dateString: string) {
+  try {
+    return new Date(dateString).toLocaleString();
+  } catch {
+    return dateString;
+  }
+}
 
 export default function QueryTrackerPage() {
-  const [queries, setQueries] = useState<Query[]>(mockQueries);
-  const [searchTerm, setSearchTerm] = useState("");
-  const [showModal, setShowModal] = useState(false);
-  const [selectedQuery, setSelectedQuery] = useState<Query | null>(null);
-  const [showPPTBuilder, setShowPPTBuilder] = useState(false);
-  const [pptQuery, setPPTQuery] = useState<Query | null>(null);
-  const [showSolutionHistory, setShowSolutionHistory] = useState(false);
-  const [historyQuery, setHistoryQuery] = useState<Query | null>(null);
+  const token = useAuthStore((state) => state.token);
+  const user = useAuthStore((state) => state.user);
+  const pathname = usePathname();
 
-  const filteredQueries = queries.filter(
-    (q) =>
-      q.clientName.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      q.queryType.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      q.id.toLowerCase().includes(searchTerm.toLowerCase())
+  const [queries, setQueries] = useState<QueryRecord[]>([]);
+  const [searchTerm, setSearchTerm] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [refreshCounter, setRefreshCounter] = useState(0);
+
+  const [partners, setPartners] = useState<PartnerOption[]>([]);
+  const [partnerSearch, setPartnerSearch] = useState("");
+  const [assigningQueryId, setAssigningQueryId] = useState<string | null>(null);
+  const [assigningPartnerId, setAssigningPartnerId] = useState("");
+  const [assignLoading, setAssignLoading] = useState(false);
+  const [assignError, setAssignError] = useState<string | null>(null);
+
+  const isSuperAdmin = user?.role === "superadmin";
+  const markInFlight = useRef(false);
+
+  const markQueriesAsRead = useCallback(
+    async (ids: string[]) => {
+      if (!token || ids.length === 0 || markInFlight.current) return;
+      markInFlight.current = true;
+      try {
+        await Promise.allSettled(
+          ids.map((id) =>
+            apiRequest(`/queries/${id}/mark-read`, {
+              method: "PATCH",
+              token,
+            })
+          )
+        );
+      } finally {
+        markInFlight.current = false;
+      }
+    },
+    [token]
   );
 
-  const getStatusColor = (status: string) => {
-    switch (status) {
-      case "pending":
-        return "bg-yellow-100 text-yellow-800";
-      case "in-progress":
-        return "bg-blue-100 text-blue-800";
-      case "completed":
-        return "bg-green-100 text-green-800";
-      default:
-        return "bg-gray-100 text-gray-800";
-    }
-  };
+  const loadQueries = useCallback(
+    async (markAsRead: boolean) => {
+      if (!token) return;
 
-  const handleDelete = (id: string) => {
-    if (confirm("Are you sure you want to delete this query?")) {
-      setQueries(queries.filter((q) => q.id !== id));
-    }
-  };
+      const controller = new AbortController();
+      setLoading(true);
+      setError(null);
 
-  const handleCreateSolution = (query: Query) => {
-    setPPTQuery(query);
-    setShowPPTBuilder(true);
-  };
+      try {
+        const response = await fetch(`${API_BASE_URL}/queries`, {
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          signal: controller.signal,
+        });
 
-  const handleViewSolution = (query: Query) => {
-    setPPTQuery(query);
-    setShowPPTBuilder(true);
-  };
+        if (!response.ok) {
+          const payload = await response.json().catch(() => ({}));
+          throw new Error(payload.message || "Failed to fetch queries");
+        }
 
-  const handleViewHistory = (query: Query) => {
-    setHistoryQuery(query);
-    setShowSolutionHistory(true);
-  };
+        const payload = await response.json();
+        const fetched: QueryRecord[] = payload.data || [];
 
-  const handlePPTSave = (data: any, status: "draft" | "completed") => {
-    if (pptQuery) {
-      setQueries(
-        queries.map((q) =>
-          q.id === pptQuery.id
-            ? {
-                ...q,
-                solution: {
-                  status,
-                  createdAt: q.solution?.createdAt || new Date().toISOString().split("T")[0],
-                  updatedAt: new Date().toISOString().split("T")[0],
-                },
-                status: status === "completed" ? "completed" : q.status,
-              }
-            : q
-        )
+        const unreadIds = fetched
+          .filter((query) => query.unreadForCurrentUser)
+          .map((query) => query.id);
+
+        if (markAsRead && unreadIds.length) {
+          await markQueriesAsRead(unreadIds);
+          setQueries(
+            fetched.map((query) =>
+              unreadIds.includes(query.id)
+                ? { ...query, unreadForCurrentUser: false }
+                : query
+            )
+          );
+          window.dispatchEvent(
+            new CustomEvent("queriesUpdated", { detail: { unreadCount: 0 } })
+          );
+        } else {
+          setQueries(fetched);
+          window.dispatchEvent(
+            new CustomEvent("queriesUpdated", { detail: { unreadCount: unreadIds.length } })
+          );
+        }
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === "AbortError")) {
+          setError(err instanceof Error ? err.message : "Failed to load queries");
+        }
+      } finally {
+        setLoading(false);
+      }
+
+      return () => controller.abort();
+    },
+    [token, markQueriesAsRead]
+  );
+
+  useEffect(() => {
+    const markAsRead = pathname === "/queries";
+    const cleanup = loadQueries(markAsRead);
+    return () => {
+      if (typeof cleanup === "function") {
+        cleanup();
+      }
+    };
+  }, [loadQueries, pathname, refreshCounter]);
+
+  useEffect(() => {
+    if (!token || !isSuperAdmin) return;
+
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const response = await apiRequest<{ success: boolean; data: any[] }>("/partners", {
+          method: "GET",
+          token,
+        });
+        if (cancelled) return;
+        const options: PartnerOption[] = (response.data || []).map((partner) => ({
+          id: partner.id,
+          name: partner.displayName || partner.name || partner.email || "Partner",
+          email: partner.email,
+        }));
+        setPartners(options);
+      } catch (err) {
+        if (!cancelled) {
+          console.error("Failed to load partners:", err);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [token, isSuperAdmin]);
+
+  const filteredQueries = useMemo(() => {
+    const term = searchTerm.trim().toLowerCase();
+    if (!term) return queries;
+
+    return queries.filter((query) => {
+      const topics = (query.enquiryTopics || []).join(" ").toLowerCase();
+      return (
+        query.customer?.fullName?.toLowerCase().includes(term) ||
+        query.customer?.email?.toLowerCase().includes(term) ||
+        query.enquiryType.toLowerCase().includes(term) ||
+        topics.includes(term)
       );
-      setShowPPTBuilder(false);
-      setPPTQuery(null);
+    });
+  }, [queries, searchTerm]);
+
+  const unreadCount = useMemo(
+    () => filteredQueries.filter((query) => query.unreadForCurrentUser).length,
+    [filteredQueries]
+  );
+
+  const filteredPartners = useMemo(() => {
+    const term = partnerSearch.trim().toLowerCase();
+    if (!term) return partners;
+    return partners.filter(
+      (partner) =>
+        partner.name.toLowerCase().includes(term) || partner.email.toLowerCase().includes(term)
+    );
+  }, [partners, partnerSearch]);
+
+  const handleRefresh = () => setRefreshCounter((count) => count + 1);
+
+  const handleStartAssign = (query: QueryRecord) => {
+    setAssignError(null);
+    setAssigningQueryId(query.id);
+    setAssigningPartnerId(query.assignedTo?.id || "");
+  };
+
+  const handleAssign = async () => {
+    if (!assigningQueryId || !assigningPartnerId) {
+      setAssignError("Please select an astrologer/partner.");
+      return;
+    }
+    if (!token) return;
+
+    setAssignLoading(true);
+    setAssignError(null);
+
+    try {
+      const response = await apiRequest<{ success: boolean; data: QueryRecord }>(
+        `/queries/${assigningQueryId}/assign`,
+        {
+          method: "PATCH",
+          token,
+          data: { assigneeId: assigningPartnerId },
+        }
+      );
+
+      setQueries((prev) =>
+        prev.map((query) => (query.id === assigningQueryId ? response.data : query))
+      );
+      setAssigningQueryId(null);
+      setAssigningPartnerId("");
+      window.dispatchEvent(
+        new CustomEvent("queriesUpdated", {
+          detail: { unreadCount: pathname === "/queries" ? 0 : undefined },
+        })
+      );
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Failed to assign astrologer. Please try again.";
+      setAssignError(message);
+    } finally {
+      setAssignLoading(false);
     }
   };
+
+  const handleCancelAssign = () => {
+    setAssigningQueryId(null);
+    setAssigningPartnerId("");
+    setAssignError(null);
+  };
+
+  if (!token) {
+    return (
+      <DashboardLayout>
+        <div className="p-6">
+          <div className="bg-amber-50 border border-amber-200 text-amber-700 rounded-lg px-4 py-3">
+            Please log in to view queries.
+          </div>
+        </div>
+      </DashboardLayout>
+    );
+  }
 
   return (
     <DashboardLayout>
       <div className="p-6 space-y-6">
-        <div className="flex justify-between items-center">
+        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
           <div>
-            <h1 className="text-3xl font-bold text-gray-800 mb-2">Query Tracker</h1>
-            <p className="text-gray-600">Manage all client queries and consultations</p>
+            <div className="flex items-center gap-2">
+              <h1 className="text-3xl font-bold text-gray-800">Query Tracker</h1>
+              {unreadCount > 0 ? (
+                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-red-100 text-red-800">
+                  +{unreadCount}
+                </span>
+              ) : null}
+            </div>
+            <p className="text-gray-600">
+              Manage enquiries coming from the Tathasstu website and keep assignments up to date.
+            </p>
           </div>
           <motion.button
-            whileHover={{ scale: 1.05 }}
-            whileTap={{ scale: 0.95 }}
-            onClick={() => {
-              setSelectedQuery(null);
-              setShowModal(true);
-            }}
-            className="bg-gradient-to-r from-spiritual-purple to-spiritual-darkPurple text-white px-6 py-3 rounded-lg font-semibold flex items-center gap-2 shadow-md hover:shadow-lg transition-shadow"
+            whileHover={{ scale: 1.03 }}
+            whileTap={{ scale: 0.97 }}
+            onClick={handleRefresh}
+            className="inline-flex items-center gap-2 px-4 py-2 bg-white border border-gray-200 rounded-lg text-sm font-medium text-gray-700 hover:bg-gray-50 shadow-sm"
           >
-            <Plus className="w-5 h-5" />
-            Add New Query
+            <RefreshCcw className="w-4 h-4" />
+            Refresh
           </motion.button>
         </div>
 
-        {/* Search */}
+        {error ? (
+          <div className="bg-red-50 border border-red-200 text-red-700 rounded-lg px-4 py-3 flex items-center gap-2">
+            <AlertCircle className="w-5 h-5" />
+            <span>{error}</span>
+          </div>
+        ) : null}
+
         <div className="bg-white rounded-xl p-4 shadow-md">
           <div className="relative">
-            <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400 w-5 h-5" />
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 w-5 h-5" />
             <input
               type="text"
-              placeholder="Search by client name, query type, or ID..."
               value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
+              onChange={(event) => setSearchTerm(event.target.value)}
+              placeholder="Search by customer name, email, or topic"
               className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-spiritual-purple focus:border-transparent outline-none"
             />
           </div>
         </div>
 
-        {/* Table */}
         <div className="bg-white rounded-xl shadow-md overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full">
               <thead className="bg-gradient-to-r from-spiritual-purple to-spiritual-darkPurple text-white">
                 <tr>
-                  <th className="px-6 py-4 text-left font-semibold">Query ID</th>
-                  <th className="px-6 py-4 text-left font-semibold">Client Name</th>
-                  <th className="px-6 py-4 text-left font-semibold">Query Type</th>
-                  <th className="px-6 py-4 text-left font-semibold">Date</th>
+                  <th className="px-6 py-4 text-left font-semibold">Customer & Contact</th>
+                  <th className="px-6 py-4 text-left font-semibold">Enquiry & Message</th>
+                  <th className="px-6 py-4 text-left font-semibold">Submitted</th>
                   <th className="px-6 py-4 text-left font-semibold">Status</th>
+                  <th className="px-6 py-4 text-left font-semibold">Priority</th>
                   <th className="px-6 py-4 text-left font-semibold">Assigned To</th>
-                  <th className="px-6 py-4 text-left font-semibold">Solution</th>
-                  <th className="px-6 py-4 text-left font-semibold">Actions</th>
+                  <th className="px-6 py-4 text-left font-semibold">Meeting Link</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-200">
+                {loading && queries.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="px-6 py-8 text-center text-gray-500">
+                      Loading queries
+                    </td>
+                  </tr>
+                ) : null}
+
+                {!loading && filteredQueries.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="px-6 py-10 text-center">
+                      <div className="max-w-md mx-auto text-gray-500">
+                        <h3 className="text-lg font-semibold text-gray-700">No queries found</h3>
+                        <p className="mt-2 text-sm text-gray-500">
+                          New enquiries will appear here as soon as they are submitted from the website.
+                        </p>
+                      </div>
+                    </td>
+                  </tr>
+                ) : null}
+
                 {filteredQueries.map((query) => (
-                  <tr key={query.id} className="hover:bg-spiritual-lightGold transition-colors">
-                    <td className="px-6 py-4 font-medium text-gray-800">{query.id}</td>
-                    <td className="px-6 py-4 text-gray-700">{query.clientName}</td>
-                    <td className="px-6 py-4 text-gray-700">{query.queryType}</td>
-                    <td className="px-6 py-4 text-gray-700">{query.date}</td>
-                    <td className="px-6 py-4">
-                      <span className={`px-3 py-1 rounded-full text-xs font-medium ${getStatusColor(query.status)}`}>
-                        {query.status}
+                  <tr
+                    key={query.id}
+                    className={`hover:bg-spiritual-lightGold transition-colors ${
+                      query.unreadForCurrentUser ? "bg-yellow-50" : ""
+                    }`}
+                  >
+                    <td className="px-6 py-4 text-gray-800 align-top">
+                      <div className="flex flex-col gap-1">
+                        <span className="font-medium">
+                          {query.customer?.fullName || query.customer?.email || "Unknown"}
+                        </span>
+                        <span className="text-sm text-gray-500">
+                          {query.customer?.email || ""}
+                        </span>
+                        {query.customer?.phone ? (
+                          <span className="text-sm text-gray-500">{query.customer.phone}</span>
+                        ) : null}
+                      </div>
+                    </td>
+                    <td className="px-6 py-4 text-gray-700 align-top">
+                      <div className="flex flex-col gap-2">
+                        <div>
+                          <span className="font-medium">{query.enquiryType}</span>
+                          {query.enquiryTopics?.length ? (
+                            <span className="ml-2 text-xs text-gray-500">
+                              {query.enquiryTopics.join(", ")}
+                            </span>
+                          ) : null}
+                        </div>
+                        {query.message ? (
+                          <div className="text-sm text-gray-600 whitespace-pre-line break-words">
+                            {query.message}
+                          </div>
+                        ) : (
+                          <span className="text-sm text-gray-400">No additional message</span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="px-6 py-4 text-gray-700 whitespace-nowrap align-top">
+                      <div className="flex items-center gap-2">
+                        <CalendarClock className="w-4 h-4 text-gray-400" />
+                        <span>{formatDate(query.createdAt)}</span>
+                      </div>
+                    </td>
+                    <td className="px-6 py-4 align-top">
+                      <span
+                        className={`px-3 py-1 rounded-full text-xs font-medium ${statusBadgeClass(
+                          query.status
+                        )}`}
+                      >
+                        {formatStatus(query.status)}
                       </span>
                     </td>
-                    <td className="px-6 py-4 text-gray-700">{query.assignedTo}</td>
-                    <td className="px-6 py-4">
-                      {query.solution ? (
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`px-3 py-1 rounded-full text-xs font-medium ${
-                              query.solution.status === "completed"
-                                ? "bg-green-100 text-green-800"
-                                : "bg-yellow-100 text-yellow-800"
-                            }`}
-                          >
-                            {query.solution.status === "completed" ? "Completed" : "Draft"}
-                          </span>
-                          <button
-                            onClick={() => handleViewSolution(query)}
-                            className="p-1 text-blue-600 hover:bg-blue-50 rounded transition-colors"
-                            title="View/Edit Solution"
-                          >
-                            <FileText className="w-4 h-4" />
-                          </button>
-                          <button
-                            onClick={() => handleViewHistory(query)}
-                            className="p-1 text-purple-600 hover:bg-purple-50 rounded transition-colors"
-                            title="View History"
-                          >
-                            <History className="w-4 h-4" />
-                          </button>
+                    <td className="px-6 py-4 text-gray-700 capitalize align-top">
+                      {query.priority}
+                    </td>
+                    <td className="px-6 py-4 text-gray-700 align-top">
+                      {query.assignedTo ? (
+                        <div className="flex flex-col">
+                          <span className="font-medium text-gray-800">{query.assignedTo.name}</span>
+                          <span className="text-xs text-gray-500">{query.assignedTo.email}</span>
                         </div>
                       ) : (
-                        <button
-                          onClick={() => handleCreateSolution(query)}
-                          className="px-3 py-1 bg-gradient-to-r from-spiritual-purple to-spiritual-darkPurple text-white text-xs rounded-lg font-medium hover:shadow-md transition-shadow flex items-center gap-1"
-                        >
-                          <FileText className="w-3 h-3" />
-                          Create Solution
-                        </button>
+                        <span className="text-sm text-gray-500">Unassigned</span>
                       )}
+                      {isSuperAdmin ? (
+                        <div className="mt-2">
+                          <button
+                            onClick={() => handleStartAssign(query)}
+                            className="text-xs text-spiritual-purple hover:underline"
+                          >
+                            Assign
+                          </button>
+                        </div>
+                      ) : null}
                     </td>
-                    <td className="px-6 py-4">
-                      <div className="flex items-center gap-2">
-                        <button
-                          onClick={() => {
-                            setSelectedQuery(query);
-                            setShowModal(true);
-                          }}
-                          className="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition-colors"
-                          title="View"
+                    <td className="px-6 py-4 text-gray-700 align-top">
+                      {query.meetingLink ? (
+                        <a
+                          href={query.meetingLink}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-spiritual-purple hover:underline text-sm break-all"
                         >
-                          <Eye className="w-4 h-4" />
-                        </button>
-                        <button
-                          onClick={() => {
-                            setSelectedQuery(query);
-                            setShowModal(true);
-                          }}
-                          className="p-2 text-green-600 hover:bg-green-50 rounded-lg transition-colors"
-                          title="Edit"
-                        >
-                          <Edit className="w-4 h-4" />
-                        </button>
-                        <button
-                          onClick={() => handleDelete(query.id)}
-                          className="p-2 text-red-600 hover:bg-red-50 rounded-lg transition-colors"
-                          title="Delete"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
+                          <LinkIcon className="w-4 h-4" />
+                          Join
+                        </a>
+                      ) : (
+                        <span className="text-sm text-gray-400"></span>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -242,206 +502,91 @@ export default function QueryTrackerPage() {
           </div>
         </div>
 
-        {/* Modal */}
-        {showModal && (
-          <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.9 }}
-              animate={{ opacity: 1, scale: 1 }}
-              className="bg-white rounded-xl p-6 w-full max-w-md"
-            >
-              <h2 className="text-2xl font-bold text-gray-800 mb-4">
-                {selectedQuery ? "Edit Query" : "Add New Query"}
-              </h2>
-              <form className="space-y-4">
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-2">Client Name</label>
-                  <input
-                    type="text"
-                    defaultValue={selectedQuery?.clientName || ""}
-                    className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-spiritual-purple focus:border-transparent outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-2">Query Type</label>
-                  <select
-                    defaultValue={selectedQuery?.queryType || ""}
-                    className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-spiritual-purple focus:border-transparent outline-none"
-                  >
-                    <option value="">Select type</option>
-                    <option value="Astrology">Astrology</option>
-                    <option value="Numerology">Numerology</option>
-                    <option value="Tarot">Tarot</option>
-                    <option value="Palmistry">Palmistry</option>
-                    <option value="Vastu">Vastu</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-2">Date</label>
-                  <input
-                    type="date"
-                    defaultValue={selectedQuery?.date || ""}
-                    className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-spiritual-purple focus:border-transparent outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-2">Status</label>
-                  <select
-                    defaultValue={selectedQuery?.status || ""}
-                    className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-spiritual-purple focus:border-transparent outline-none"
-                  >
-                    <option value="pending">Pending</option>
-                    <option value="in-progress">In Progress</option>
-                    <option value="completed">Completed</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-2">Assigned To</label>
-                  <input
-                    type="text"
-                    defaultValue={selectedQuery?.assignedTo || ""}
-                    className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-spiritual-purple focus:border-transparent outline-none"
-                  />
-                </div>
-                <div className="flex gap-3 pt-4">
-                  <button
-                    type="button"
-                    onClick={() => setShowModal(false)}
-                    className="flex-1 px-4 py-2 border border-gray-300 rounded-lg text-gray-700 hover:bg-gray-50 transition-colors"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    className="flex-1 px-4 py-2 bg-gradient-to-r from-spiritual-purple to-spiritual-darkPurple text-white rounded-lg font-semibold hover:shadow-lg transition-shadow"
-                  >
-                    {selectedQuery ? "Update" : "Create"}
-                  </button>
-                </div>
-              </form>
-            </motion.div>
-          </div>
-        )}
-
-        {/* PPT Builder */}
-        {showPPTBuilder && pptQuery && (
-          <PPTBuilder
-            query={pptQuery}
-            onClose={() => {
-              setShowPPTBuilder(false);
-              setPPTQuery(null);
-            }}
-            onSave={handlePPTSave}
-          />
-        )}
-
-        {/* Solution History Modal */}
-        {showSolutionHistory && historyQuery && (
-          <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.9 }}
-              animate={{ opacity: 1, scale: 1 }}
-              className="bg-white rounded-xl p-6 w-full max-w-3xl max-h-[80vh] overflow-y-auto"
-            >
-              <div className="flex justify-between items-center mb-4">
-                <div>
-                  <h2 className="text-2xl font-bold text-gray-800">Solution History</h2>
-                  <p className="text-sm text-gray-600 mt-1">
-                    Query: {historyQuery.id} - {historyQuery.clientName}
-                  </p>
-                </div>
-                <button
-                  onClick={() => {
-                    setShowSolutionHistory(false);
-                    setHistoryQuery(null);
-                  }}
-                  className="p-2 hover:bg-gray-100 rounded-lg transition-colors"
-                >
-                  <X className="w-6 h-6" />
-                </button>
-              </div>
-
-              <div className="space-y-4">
-                {historyQuery.solution && (
-                  <div className="border border-gray-200 rounded-lg p-4">
-                    <div className="flex justify-between items-start mb-3">
-                      <div>
-                        <h3 className="font-semibold text-gray-800">Solution Details</h3>
-                        <p className="text-sm text-gray-600">
-                          Status:{" "}
-                          <span
-                            className={`px-2 py-1 rounded text-xs font-medium ${
-                              historyQuery.solution.status === "completed"
-                                ? "bg-green-100 text-green-800"
-                                : "bg-yellow-100 text-yellow-800"
-                            }`}
-                          >
-                            {historyQuery.solution.status}
-                          </span>
-                        </p>
-                      </div>
-                      <div className="text-right text-sm text-gray-600">
-                        <p>Created: {historyQuery.solution.createdAt}</p>
-                        <p>Updated: {historyQuery.solution.updatedAt}</p>
-                      </div>
-                    </div>
-                    <div className="mt-4">
-                      <button
-                        onClick={() => {
-                          setShowSolutionHistory(false);
-                          handleViewSolution(historyQuery);
-                        }}
-                        className="px-4 py-2 bg-gradient-to-r from-spiritual-purple to-spiritual-darkPurple text-white rounded-lg font-medium hover:shadow-md transition-shadow"
-                      >
-                        View/Edit Solution
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* Query Timeline */}
-                <div className="border border-gray-200 rounded-lg p-4">
-                  <h3 className="font-semibold text-gray-800 mb-3">Query Timeline</h3>
-                  <div className="space-y-3">
-                    <div className="flex items-start gap-3">
-                      <div className="w-2 h-2 bg-spiritual-purple rounded-full mt-2"></div>
-                      <div>
-                        <p className="font-medium text-gray-800">Query Created</p>
-                        <p className="text-sm text-gray-600">{historyQuery.date}</p>
-                      </div>
-                    </div>
-                    {historyQuery.solution && (
-                      <>
-                        <div className="flex items-start gap-3">
-                          <div className="w-2 h-2 bg-green-500 rounded-full mt-2"></div>
-                          <div>
-                            <p className="font-medium text-gray-800">
-                              Solution {historyQuery.solution.status === "completed" ? "Completed" : "Drafted"}
-                            </p>
-                            <p className="text-sm text-gray-600">{historyQuery.solution.updatedAt}</p>
-                          </div>
-                        </div>
-                        {historyQuery.solution.status === "completed" && (
-                          <div className="flex items-start gap-3">
-                            <div className="w-2 h-2 bg-blue-500 rounded-full mt-2"></div>
-                            <div>
-                              <p className="font-medium text-gray-800">Solution Sent to Client</p>
-                              <p className="text-sm text-gray-600">
-                                Email sent to {historyQuery.clientEmail || "client email"}
-                              </p>
-                            </div>
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </motion.div>
-          </div>
-        )}
+        <p className="text-xs text-gray-400">
+          {isSuperAdmin
+            ? "Super admins can assign queries and update statuses. Partners see only their assigned conversations."
+            : "You are viewing the enquiries that have been assigned to you by a super admin."}
+        </p>
       </div>
+
+      {isSuperAdmin && assigningQueryId ? (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+          <div className="bg-white rounded-xl shadow-lg w-full max-w-lg p-6 space-y-5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xl font-semibold text-gray-800">Assign Astrologer</h2>
+              <button
+                onClick={handleCancelAssign}
+                className="text-sm text-gray-500 hover:text-gray-700"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-sm font-medium text-gray-700">
+                Search Astrologer / Partner
+              </label>
+              <input
+                type="text"
+                value={partnerSearch}
+                onChange={(event) => setPartnerSearch(event.target.value)}
+                placeholder="Start typing a name or email"
+                className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-spiritual-purple focus:border-transparent outline-none"
+              />
+            </div>
+
+            <div className="max-h-64 overflow-y-auto border border-gray-200 rounded-lg divide-y">
+              {filteredPartners.length === 0 ? (
+                <div className="p-4 text-sm text-gray-500">
+                  No partners found. Make sure the astrologer account exists.
+                </div>
+              ) : (
+                filteredPartners.map((partner) => (
+                  <label
+                    key={partner.id}
+                    className="flex items-center justify-between px-4 py-3 hover:bg-gray-50 cursor-pointer"
+                  >
+                    <div>
+                      <p className="font-medium text-gray-800">{partner.name}</p>
+                      <p className="text-xs text-gray-500">{partner.email}</p>
+                    </div>
+                    <input
+                      type="radio"
+                      name="selected-partner"
+                      value={partner.id}
+                      checked={assigningPartnerId === partner.id}
+                      onChange={() => setAssigningPartnerId(partner.id)}
+                      className="text-spiritual-purple focus:ring-spiritual-purple"
+                    />
+                  </label>
+                ))
+              )}
+            </div>
+
+            {assignError ? (
+              <div className="bg-red-50 border border-red-200 text-red-700 rounded-lg px-4 py-2 text-sm">
+                {assignError}
+              </div>
+            ) : null}
+
+            <div className="flex justify-end gap-3">
+              <button
+                onClick={handleCancelAssign}
+                className="px-4 py-2 border border-gray-300 rounded-lg text-gray-700 hover:bg-gray-50"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleAssign}
+                disabled={assignLoading}
+                className="px-4 py-2 bg-gradient-to-r from-spiritual-purple to-spiritual-darkPurple text-white rounded-lg font-semibold hover:shadow disabled:opacity-60 disabled:cursor-not-allowed"
+              >
+                {assignLoading ? "Assigning" : "Assign"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </DashboardLayout>
   );
 }
-

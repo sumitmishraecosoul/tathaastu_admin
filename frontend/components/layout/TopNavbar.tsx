@@ -8,10 +8,11 @@ import Link from "next/link";
 
 export default function TopNavbar() {
   const router = useRouter();
-  const { user, logout } = useAuthStore();
+  const user = useAuthStore((state) => state.user);
+  const logout = useAuthStore((state) => state.logout);
 
-  const handleLogout = () => {
-    logout();
+  const handleLogout = async () => {
+    await logout();
     router.push("/login");
   };
 
@@ -69,7 +70,10 @@ export default function TopNavbar() {
 
         <div className="ml-2">
           <p className="text-sm font-medium text-gray-700">
-            {user?.name || "Admin"}
+            {user?.displayName ||
+              [user?.firstName, user?.lastName].filter(Boolean).join(" ") ||
+              user?.email ||
+              "Admin"}
           </p>
         </div>
       </div>

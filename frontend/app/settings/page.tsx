@@ -35,7 +35,11 @@ export default function SettingsPage() {
                 </label>
                 <input
                   type="text"
-                  defaultValue={user?.name || "Admin User"}
+                  defaultValue={
+                    user?.displayName ||
+                    [user?.firstName, user?.lastName].filter(Boolean).join(" ") ||
+                    "Admin User"
+                  }
                   className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-spiritual-purple focus:border-transparent outline-none"
                 />
               </div>

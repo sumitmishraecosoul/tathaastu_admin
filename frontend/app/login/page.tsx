@@ -1,21 +1,42 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAuthStore } from "@/store/authStore";
 import { motion } from "framer-motion";
+import Link from "next/link";
 
 export default function LoginPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
   const router = useRouter();
   const login = useAuthStore((state) => state.login);
+  const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
+  const hasHydrated = useAuthStore((state) => state.hasHydrated);
+  const isDevelopment = useMemo(() => process.env.NODE_ENV !== "production", []);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  useEffect(() => {
+    if (hasHydrated && isAuthenticated) {
+      router.replace("/dashboard");
+    }
+  }, [hasHydrated, isAuthenticated, router]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    // Bypass authentication - just login
-    login(email || "admin@tathasstu.com", password || "admin");
-    router.push("/dashboard");
+    setError(null);
+    setIsLoading(true);
+
+    try {
+      await login(email || "admin@tathasstu.com", password || "admin@123");
+      router.push("/dashboard");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to login";
+      setError(message);
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   return (
@@ -68,18 +89,33 @@ export default function LoginPage() {
             />
           </div>
 
+          {error ? (
+            <div className="rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">
+              {error}
+            </div>
+          ) : null}
+
           <motion.button
             whileHover={{ scale: 1.02 }}
             whileTap={{ scale: 0.98 }}
             type="submit"
-            className="w-full bg-gradient-to-r from-spiritual-purple to-spiritual-darkPurple text-white py-3 rounded-lg font-semibold hover:shadow-lg transition-shadow"
+            disabled={isLoading}
+            className="w-full bg-gradient-to-r from-spiritual-purple to-spiritual-darkPurple text-white py-3 rounded-lg font-semibold hover:shadow-lg transition-shadow disabled:opacity-60 disabled:cursor-not-allowed"
           >
-            Login
+            {isLoading ? "Signing you in..." : "Login"}
           </motion.button>
 
           <p className="text-xs text-center text-gray-500">
-            Authentication bypassed for development
+            Enter credentials shared with you. Contact a superadmin if you need access.
           </p>
+          {isDevelopment ? (
+            <p className="text-xs text-center text-gray-500">
+              Need an account?{" "}
+              <Link href="/signup" className="text-spiritual-purple font-medium">
+                Create one (development only)
+              </Link>
+            </p>
+          ) : null}
         </form>
       </motion.div>
     </div>
