@@ -1,10 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import DashboardLayout from "@/components/layout/DashboardLayout";
-import { Plus, Eye, Edit, Trash2, Search, FileText, History, X } from "lucide-react";
+import { Plus, Eye, Edit, Trash2, Search, FileText, History, X, Download } from "lucide-react";
 import { motion } from "framer-motion";
 import PPTBuilder from "@/components/PPTBuilder";
+import { downloadSolutionPPT, type ExportPPTData } from "@/lib/pptExport";
 
 interface Query {
   id: string;
@@ -20,6 +21,7 @@ interface Query {
     updatedAt: string;
   };
 }
+
 
 const mockQueries: Query[] = [
   { id: "Q001", clientName: "John Doe", queryType: "Astrology", date: "2025-01-15", status: "pending", assignedTo: "Astrologer A", clientEmail: "john@example.com" },
@@ -38,6 +40,25 @@ export default function QueryTrackerPage() {
   const [pptQuery, setPPTQuery] = useState<Query | null>(null);
   const [showSolutionHistory, setShowSolutionHistory] = useState(false);
   const [historyQuery, setHistoryQuery] = useState<Query | null>(null);
+  const [solutionData, setSolutionData] = useState<Record<string, ExportPPTData>>({});
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    const loadQueries = async () => {
+      try {
+        const response = await fetch("/api/queries");
+        if (!response.ok) return;
+        const payload = await response.json();
+        if (payload?.data) {
+          setQueries(payload.data);
+        }
+      } catch (error) {
+        console.error("Failed to load queries", error);
+      }
+    };
+
+    loadQueries();
+  }, []);
 
   const filteredQueries = queries.filter(
     (q) =>
@@ -70,7 +91,18 @@ export default function QueryTrackerPage() {
     setShowPPTBuilder(true);
   };
 
-  const handleViewSolution = (query: Query) => {
+  const handleViewSolution = async (query: Query) => {
+    try {
+      const response = await fetch(`/api/queries/${query.id}/solution`);
+      if (response.ok) {
+        const payload = await response.json();
+        if (payload?.data) {
+          setSolutionData((prev) => ({ ...prev, [query.id]: payload.data }));
+        }
+      }
+    } catch (error) {
+      console.error("Failed to load solution", error);
+    }
     setPPTQuery(query);
     setShowPPTBuilder(true);
   };
@@ -80,8 +112,22 @@ export default function QueryTrackerPage() {
     setShowSolutionHistory(true);
   };
 
-  const handlePPTSave = (data: any, status: "draft" | "completed") => {
+  const handlePPTSave = async (data: ExportPPTData, status: "draft" | "completed") => {
     if (pptQuery) {
+      setLoading(true);
+      try {
+        await fetch(`/api/queries/${pptQuery.id}/solution`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pptData: data, status }),
+        });
+      } catch (error) {
+        console.error("Failed to save solution", error);
+      } finally {
+        setLoading(false);
+      }
+
+      setSolutionData((prev) => ({ ...prev, [pptQuery.id]: data }));
       setQueries(
         queries.map((q) =>
           q.id === pptQuery.id
@@ -102,6 +148,29 @@ export default function QueryTrackerPage() {
     }
   };
 
+  const handleDownloadSolution = async (query: Query) => {
+    try {
+      let data = solutionData[query.id];
+      if (!data) {
+        const response = await fetch(`/api/queries/${query.id}/solution`);
+        if (!response.ok) {
+          alert("No solution found to download.");
+          return;
+        }
+        const payload = await response.json();
+        data = payload?.data;
+      }
+      if (!data) {
+        alert("No solution found to download.");
+        return;
+      }
+      await downloadSolutionPPT(query.id);
+    } catch (error) {
+      console.error("Failed to download PPT", error);
+      alert("Unable to download PPT right now.");
+    }
+  };
+
   return (
     <DashboardLayout>
       <div className="p-6 space-y-6">
@@ -109,6 +178,7 @@ export default function QueryTrackerPage() {
           <div>
             <h1 className="text-3xl font-bold text-gray-800 mb-2">Query Tracker</h1>
             <p className="text-gray-600">Manage all client queries and consultations</p>
+            {loading && <p className="text-xs text-spiritual-purple mt-2">Saving solution...</p>}
           </div>
           <motion.button
             whileHover={{ scale: 1.05 }}
@@ -192,6 +262,13 @@ export default function QueryTrackerPage() {
                             title="View History"
                           >
                             <History className="w-4 h-4" />
+                          </button>
+                          <button
+                            onClick={() => handleDownloadSolution(query)}
+                            className="p-1 text-emerald-600 hover:bg-emerald-50 rounded transition-colors"
+                            title="Download PPT"
+                          >
+                            <Download className="w-4 h-4" />
                           </button>
                         </div>
                       ) : (
@@ -327,6 +404,7 @@ export default function QueryTrackerPage() {
         {showPPTBuilder && pptQuery && (
           <PPTBuilder
             query={pptQuery}
+            initialData={solutionData[pptQuery.id] || null}
             onClose={() => {
               setShowPPTBuilder(false);
               setPPTQuery(null);
@@ -385,7 +463,7 @@ export default function QueryTrackerPage() {
                         <p>Updated: {historyQuery.solution.updatedAt}</p>
                       </div>
                     </div>
-                    <div className="mt-4">
+                    <div className="mt-4 flex items-center gap-2">
                       <button
                         onClick={() => {
                           setShowSolutionHistory(false);
@@ -394,6 +472,13 @@ export default function QueryTrackerPage() {
                         className="px-4 py-2 bg-gradient-to-r from-spiritual-purple to-spiritual-darkPurple text-white rounded-lg font-medium hover:shadow-md transition-shadow"
                       >
                         View/Edit Solution
+                      </button>
+                      <button
+                        onClick={() => handleDownloadSolution(historyQuery)}
+                        className="px-4 py-2 bg-gradient-to-r from-emerald-500 to-green-600 text-white rounded-lg font-medium hover:shadow-md transition-shadow flex items-center gap-2"
+                      >
+                        <Download className="w-4 h-4" />
+                        Download PPT
                       </button>
                     </div>
                   </div>

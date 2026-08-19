@@ -1,9 +1,11 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import DashboardLayout from "@/components/layout/DashboardLayout";
-import { Users, Clock, CheckCircle, Calendar as CalendarIcon } from "lucide-react";
+import { Users, Clock, CheckCircle, Calendar as CalendarIcon, Download } from "lucide-react";
 import { motion } from "framer-motion";
 import { BarChart, Bar, LineChart, Line, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from "recharts";
+import { downloadSolutionPPT, type ExportPPTData } from "@/lib/pptExport";
 
 const kpiData = [
   { label: "Total Users", value: "12,543", icon: Users, color: "from-spiritual-purple to-spiritual-darkPurple" },
@@ -39,6 +41,35 @@ const recentActivity = [
 ];
 
 export default function DashboardPage() {
+  const [completedSolutions, setCompletedSolutions] = useState<
+    Array<{
+      id: string;
+      clientName: string;
+      queryType: string;
+      solutionUpdatedAt: string;
+      pptData: ExportPPTData;
+    }>
+  >([]);
+
+  useEffect(() => {
+    const loadCompletedSolutions = async () => {
+      try {
+        const response = await fetch("/api/queries/solutions/completed");
+        if (!response.ok) return;
+        const payload = await response.json();
+        setCompletedSolutions(payload?.data || []);
+      } catch (error) {
+        console.error("Failed to load completed solutions", error);
+      }
+    };
+
+    loadCompletedSolutions();
+  }, []);
+
+  const handleDownload = async (solution: { id: string; pptData: ExportPPTData }) => {
+    await downloadSolutionPPT(solution.id);
+  };
+
   return (
     <DashboardLayout>
       <div className="p-6 space-y-6">
@@ -179,6 +210,39 @@ export default function DashboardPage() {
             </div>
           </motion.div>
         </div>
+
+        {/* Completed Solutions Download */}
+        <motion.div
+          initial={{ opacity: 0, y: 20 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ delay: 0.8 }}
+          className="bg-white rounded-xl p-6 shadow-md"
+        >
+          <h2 className="text-xl font-semibold text-gray-800 mb-4">Download Client PPTs</h2>
+          {completedSolutions.length === 0 ? (
+            <p className="text-sm text-gray-600">No completed solutions available yet.</p>
+          ) : (
+            <div className="space-y-3">
+              {completedSolutions.map((solution) => (
+                <div key={solution.id} className="border border-gray-200 rounded-lg p-4 flex items-center justify-between">
+                  <div>
+                    <p className="font-medium text-gray-800">{solution.clientName}</p>
+                    <p className="text-xs text-gray-600">
+                      {solution.id} • {solution.queryType} • Updated {solution.solutionUpdatedAt}
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => handleDownload(solution)}
+                    className="px-3 py-2 bg-gradient-to-r from-spiritual-purple to-spiritual-darkPurple text-white rounded-lg text-sm font-medium flex items-center gap-2"
+                  >
+                    <Download className="w-4 h-4" />
+                    Download PPT
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </motion.div>
       </div>
     </DashboardLayout>
   );

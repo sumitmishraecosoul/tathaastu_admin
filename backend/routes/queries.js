@@ -1,4 +1,5 @@
 const express = require("express");
+const { buildSolutionPPT } = require("../lib/pptTemplate");
 const router = express.Router();
 
 // Mock data
@@ -11,9 +12,147 @@ let queries = [
 // Store for PPT solutions
 let solutions = {};
 
+
 // Get all queries
 router.get("/", (req, res) => {
   res.json({ success: true, data: queries });
+});
+
+// Get completed solutions for dashboard download list
+router.get("/solutions/completed", (req, res) => {
+  const completed = queries
+    .filter((q) => q.solution?.status === "completed" && solutions[q.id])
+    .map((q) => ({
+      id: q.id,
+      clientName: q.clientName,
+      clientEmail: q.clientEmail || "",
+      queryType: q.queryType,
+      date: q.date,
+      solutionUpdatedAt: q.solution?.updatedAt,
+      pptData: solutions[q.id],
+    }));
+
+  res.json({ success: true, data: completed });
+});
+
+// Public endpoint for submitting queries from website
+router.post("/public", (req, res) => {
+  try {
+    const { firstName, lastName, email, enquiryTopics, enquiryType, message, phone, priority, source } = req.body;
+
+    // Validation
+    if (!firstName || !lastName || !email) {
+      return res.status(400).json({ 
+        success: false, 
+        message: "Missing required fields: firstName, lastName, and email are required" 
+      });
+    }
+
+    // Validate email format
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(email)) {
+      return res.status(400).json({ 
+        success: false, 
+        message: "Invalid email format" 
+      });
+    }
+
+    // Create query with mapped fields
+    const newQuery = {
+      id: `Q${String(queries.length + 1).padStart(3, "0")}`,
+      clientName: `${firstName} ${lastName}`,
+      clientEmail: email,
+      queryType: enquiryType || "General",
+      date: new Date().toISOString().split("T")[0],
+      status: "pending",
+      message: message || "",
+      phone: phone || "",
+      priority: priority || "normal",
+      source: source || "website",
+      enquiryTopics: enquiryTopics || [],
+      firstName: firstName,
+      lastName: lastName,
+      enquiryType: enquiryType,
+      createdAt: new Date().toISOString(),
+    };
+
+    queries.push(newQuery);
+
+    console.log(`✅ New public query received: ${newQuery.id} from ${email}`);
+
+    res.status(201).json({ 
+      success: true, 
+      message: "Query submitted successfully",
+      data: newQuery 
+    });
+  } catch (error) {
+    console.error("❌ Error processing public query:", error);
+    res.status(500).json({ 
+      success: false, 
+      message: "Internal server error while processing query",
+      error: error.message 
+    });
+  }
+});
+
+// Get meta data for enquiry options (must be before /:id route)
+router.get("/meta/enquiry-options", (req, res) => {
+  try {
+    const enquiryOptions = {
+      enquiryTypes: [
+        "Astrology",
+        "Numerology",
+        "Tarot",
+        "Palmistry",
+        "Vastu",
+        "Spiritual Healing",
+        "Crystal Healing",
+        "Reiki",
+        "Meditation",
+        "General",
+      ],
+      enquiryTopics: [
+        "Career & Business",
+        "Love & Relationships",
+        "Health & Wellness",
+        "Finance & Wealth",
+        "Education & Learning",
+        "Family & Home",
+        "Travel & Relocation",
+        "Spiritual Growth",
+        "Personal Development",
+        "Other",
+      ],
+      priorities: ["low", "normal", "high", "urgent"],
+      sources: ["website", "phone", "email", "walk-in", "referral"],
+    };
+
+    res.json({ success: true, data: enquiryOptions });
+  } catch (error) {
+    console.error("❌ Error fetching enquiry options:", error);
+    res.status(500).json({
+      success: false,
+      message: "Internal server error while fetching enquiry options",
+      error: error.message,
+    });
+  }
+});
+
+// Get Solution History for a client (must be before /:id route)
+router.get("/client/:email/history", (req, res) => {
+  const { email } = req.params;
+  const clientQueries = queries.filter((q) => q.clientEmail === email);
+  const history = clientQueries
+    .filter((q) => q.solution)
+    .map((q) => ({
+      queryId: q.id,
+      queryType: q.queryType,
+      date: q.date,
+      solution: solutions[q.id] || null,
+      solutionStatus: q.solution,
+    }));
+
+  res.json({ success: true, data: history });
 });
 
 // Get single query
@@ -111,21 +250,25 @@ router.get("/:id/solution", (req, res) => {
   res.json({ success: true, data: solution });
 });
 
-// Get Solution History for a client
-router.get("/client/:email/history", (req, res) => {
-  const { email } = req.params;
-  const clientQueries = queries.filter((q) => q.clientEmail === email);
-  const history = clientQueries
-    .filter((q) => q.solution)
-    .map((q) => ({
-      queryId: q.id,
-      queryType: q.queryType,
-      date: q.date,
-      solution: solutions[q.id] || null,
-      solutionStatus: q.solution,
-    }));
+// Download PPT solution file
+router.get("/:id/solution/ppt", async (req, res) => {
+  const { id } = req.params;
+  const solution = solutions[id];
+  const query = queries.find((q) => q.id === id);
 
-  res.json({ success: true, data: history });
+  if (!solution || !query) {
+    return res.status(404).json({ success: false, message: "Solution not found" });
+  }
+
+  try {
+    const pptBuffer = await buildSolutionPPT(id, solution);
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.presentationml.presentation");
+    res.setHeader("Content-Disposition", `attachment; filename=\"${id}-solution.pptx\"`);
+    return res.send(pptBuffer);
+  } catch (error) {
+    console.error("❌ Error generating PPT:", error);
+    return res.status(500).json({ success: false, message: "Failed to generate PPT" });
+  }
 });
 
 module.exports = router;
